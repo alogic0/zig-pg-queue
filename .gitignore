@@ -1,0 +1,9 @@
+.zig-cache/
+zig-pkg/
+zig-out/
+
+.idea/
+.vscode/
+.DS_Store
+
+/zig-pg-queue-*.tar.gz
