@@ -144,6 +144,85 @@ pub const claim_by_kind =
     \\          item.max_attempts
 ;
 
+pub const claim_uncapped_with_hold =
+    \\WITH candidate AS (
+    \\    SELECT w.id
+    \\    FROM work_items AS w
+    \\    WHERE w.state IN ('ready', 'retry')
+    \\      AND w.available_at <= clock_timestamp()
+    \\      AND w.attempts < w.max_attempts
+    \\      AND NOT EXISTS (
+    \\          SELECT 1
+    \\          FROM work_items AS hold
+    \\          WHERE hold.job_id = w.job_id
+    \\            AND hold.state = $3::text
+    \\            AND ($4::text IS NULL OR hold.kind = $4::text)
+    \\            AND ($5::text IS NULL OR hold.last_error_code = $5::text)
+    \\      )
+    \\    ORDER BY w.priority DESC, w.available_at, w.id
+    \\    FOR UPDATE SKIP LOCKED
+    \\    LIMIT 1
+    \\)
+    \\UPDATE work_items AS item
+    \\SET state = 'running',
+    \\    lease_owner = $1,
+    \\    lease_expires_at = clock_timestamp() + ($2::bigint * interval '1 millisecond'),
+    \\    attempts = item.attempts + 1,
+    \\    started_at = COALESCE(item.started_at, clock_timestamp()),
+    \\    updated_at = clock_timestamp()
+    \\FROM candidate
+    \\WHERE item.id = candidate.id
+    \\RETURNING item.id,
+    \\          item.job_id::text,
+    \\          item.kind,
+    \\          item.payload::text,
+    \\          item.chunk_id,
+    \\          item.correlation_id::text,
+    \\          item.idempotency_key,
+    \\          item.attempts,
+    \\          item.max_attempts
+;
+
+pub const claim_by_kind_with_hold =
+    \\WITH candidate AS (
+    \\    SELECT w.id
+    \\    FROM work_items AS w
+    \\    WHERE w.state IN ('ready', 'retry')
+    \\      AND w.available_at <= clock_timestamp()
+    \\      AND w.attempts < w.max_attempts
+    \\      AND w.kind = $3
+    \\      AND NOT EXISTS (
+    \\          SELECT 1
+    \\          FROM work_items AS hold
+    \\          WHERE hold.job_id = w.job_id
+    \\            AND hold.state = $4::text
+    \\            AND ($5::text IS NULL OR hold.kind = $5::text)
+    \\            AND ($6::text IS NULL OR hold.last_error_code = $6::text)
+    \\      )
+    \\    ORDER BY w.priority DESC, w.available_at, w.id
+    \\    FOR UPDATE SKIP LOCKED
+    \\    LIMIT 1
+    \\)
+    \\UPDATE work_items AS item
+    \\SET state = 'running',
+    \\    lease_owner = $1,
+    \\    lease_expires_at = clock_timestamp() + ($2::bigint * interval '1 millisecond'),
+    \\    attempts = item.attempts + 1,
+    \\    started_at = COALESCE(item.started_at, clock_timestamp()),
+    \\    updated_at = clock_timestamp()
+    \\FROM candidate
+    \\WHERE item.id = candidate.id
+    \\RETURNING item.id,
+    \\          item.job_id::text,
+    \\          item.kind,
+    \\          item.payload::text,
+    \\          item.chunk_id,
+    \\          item.correlation_id::text,
+    \\          item.idempotency_key,
+    \\          item.attempts,
+    \\          item.max_attempts
+;
+
 pub const claim_capped_lock_parent =
     \\SELECT j.id::text
     \\FROM work_items w
@@ -179,6 +258,63 @@ pub const claim_capped_lock_parent_by_kind =
     \\  AND w.available_at <= clock_timestamp()
     \\  AND w.attempts < w.max_attempts
     \\  AND w.kind = $3
+    \\  AND (w.kind <> $1 OR active.running < $2::bigint)
+    \\ORDER BY w.priority DESC, active.running, w.available_at, w.id
+    \\LIMIT 1
+    \\FOR NO KEY UPDATE OF j SKIP LOCKED
+;
+
+pub const claim_capped_lock_parent_with_hold =
+    \\SELECT j.id::text
+    \\FROM work_items w
+    \\JOIN queue_jobs j ON j.id = w.job_id
+    \\CROSS JOIN LATERAL (
+    \\    SELECT count(*) AS running
+    \\    FROM work_items r
+    \\    WHERE r.job_id = w.job_id
+    \\      AND r.kind = $1
+    \\      AND r.state = 'running'
+    \\) active
+    \\WHERE w.state IN ('ready', 'retry')
+    \\  AND w.available_at <= clock_timestamp()
+    \\  AND w.attempts < w.max_attempts
+    \\  AND NOT EXISTS (
+    \\      SELECT 1
+    \\      FROM work_items AS hold
+    \\      WHERE hold.job_id = w.job_id
+    \\        AND hold.state = $3::text
+    \\        AND ($4::text IS NULL OR hold.kind = $4::text)
+    \\        AND ($5::text IS NULL OR hold.last_error_code = $5::text)
+    \\  )
+    \\  AND (w.kind <> $1 OR active.running < $2::bigint)
+    \\ORDER BY w.priority DESC, active.running, w.available_at, w.id
+    \\LIMIT 1
+    \\FOR NO KEY UPDATE OF j SKIP LOCKED
+;
+
+pub const claim_capped_lock_parent_by_kind_with_hold =
+    \\SELECT j.id::text
+    \\FROM work_items w
+    \\JOIN queue_jobs j ON j.id = w.job_id
+    \\CROSS JOIN LATERAL (
+    \\    SELECT count(*) AS running
+    \\    FROM work_items r
+    \\    WHERE r.job_id = w.job_id
+    \\      AND r.kind = $1
+    \\      AND r.state = 'running'
+    \\) active
+    \\WHERE w.state IN ('ready', 'retry')
+    \\  AND w.available_at <= clock_timestamp()
+    \\  AND w.attempts < w.max_attempts
+    \\  AND w.kind = $3
+    \\  AND NOT EXISTS (
+    \\      SELECT 1
+    \\      FROM work_items AS hold
+    \\      WHERE hold.job_id = w.job_id
+    \\        AND hold.state = $4::text
+    \\        AND ($5::text IS NULL OR hold.kind = $5::text)
+    \\        AND ($6::text IS NULL OR hold.last_error_code = $6::text)
+    \\  )
     \\  AND (w.kind <> $1 OR active.running < $2::bigint)
     \\ORDER BY w.priority DESC, active.running, w.available_at, w.id
     \\LIMIT 1
@@ -236,6 +372,107 @@ pub const claim_capped_update_by_kind =
     \\      AND available_at <= clock_timestamp()
     \\      AND attempts < max_attempts
     \\      AND kind = $6
+    \\      AND (
+    \\          kind <> $4
+    \\          OR (
+    \\              SELECT count(*)
+    \\              FROM work_items
+    \\              WHERE job_id = $3::uuid
+    \\                AND kind = $4
+    \\                AND state = 'running'
+    \\          ) < $5::bigint
+    \\      )
+    \\    ORDER BY priority DESC, available_at, id
+    \\    FOR UPDATE SKIP LOCKED
+    \\    LIMIT 1
+    \\)
+    \\UPDATE work_items AS item
+    \\SET state = 'running',
+    \\    lease_owner = $1,
+    \\    lease_expires_at = clock_timestamp() + ($2::bigint * interval '1 millisecond'),
+    \\    attempts = item.attempts + 1,
+    \\    started_at = COALESCE(item.started_at, clock_timestamp()),
+    \\    updated_at = clock_timestamp()
+    \\FROM candidate
+    \\WHERE item.id = candidate.id
+    \\RETURNING item.id,
+    \\          item.job_id::text,
+    \\          item.kind,
+    \\          item.payload::text,
+    \\          item.chunk_id,
+    \\          item.correlation_id::text,
+    \\          item.idempotency_key,
+    \\          item.attempts,
+    \\          item.max_attempts
+;
+
+pub const claim_capped_update_with_hold =
+    \\WITH candidate AS (
+    \\    SELECT id
+    \\    FROM work_items
+    \\    WHERE job_id = $3::uuid
+    \\      AND state IN ('ready', 'retry')
+    \\      AND available_at <= clock_timestamp()
+    \\      AND attempts < max_attempts
+    \\      AND NOT EXISTS (
+    \\          SELECT 1
+    \\          FROM work_items AS hold
+    \\          WHERE hold.job_id = $3::uuid
+    \\            AND hold.state = $6::text
+    \\            AND ($7::text IS NULL OR hold.kind = $7::text)
+    \\            AND ($8::text IS NULL OR hold.last_error_code = $8::text)
+    \\      )
+    \\      AND (
+    \\          kind <> $4
+    \\          OR (
+    \\              SELECT count(*)
+    \\              FROM work_items
+    \\              WHERE job_id = $3::uuid
+    \\                AND kind = $4
+    \\                AND state = 'running'
+    \\          ) < $5::bigint
+    \\      )
+    \\    ORDER BY priority DESC, available_at, id
+    \\    FOR UPDATE SKIP LOCKED
+    \\    LIMIT 1
+    \\)
+    \\UPDATE work_items AS item
+    \\SET state = 'running',
+    \\    lease_owner = $1,
+    \\    lease_expires_at = clock_timestamp() + ($2::bigint * interval '1 millisecond'),
+    \\    attempts = item.attempts + 1,
+    \\    started_at = COALESCE(item.started_at, clock_timestamp()),
+    \\    updated_at = clock_timestamp()
+    \\FROM candidate
+    \\WHERE item.id = candidate.id
+    \\RETURNING item.id,
+    \\          item.job_id::text,
+    \\          item.kind,
+    \\          item.payload::text,
+    \\          item.chunk_id,
+    \\          item.correlation_id::text,
+    \\          item.idempotency_key,
+    \\          item.attempts,
+    \\          item.max_attempts
+;
+
+pub const claim_capped_update_by_kind_with_hold =
+    \\WITH candidate AS (
+    \\    SELECT id
+    \\    FROM work_items
+    \\    WHERE job_id = $3::uuid
+    \\      AND state IN ('ready', 'retry')
+    \\      AND available_at <= clock_timestamp()
+    \\      AND attempts < max_attempts
+    \\      AND kind = $6
+    \\      AND NOT EXISTS (
+    \\          SELECT 1
+    \\          FROM work_items AS hold
+    \\          WHERE hold.job_id = $3::uuid
+    \\            AND hold.state = $7::text
+    \\            AND ($8::text IS NULL OR hold.kind = $8::text)
+    \\            AND ($9::text IS NULL OR hold.last_error_code = $9::text)
+    \\      )
     \\      AND (
     \\          kind <> $4
     \\          OR (

@@ -55,6 +55,36 @@ pub const FailureDisposition = enum {
     dead,
 };
 
+pub const WorkItemState = enum {
+    blocked,
+    ready,
+    running,
+    retry,
+    completed,
+    dead,
+
+    pub fn asSql(self: WorkItemState) []const u8 {
+        return switch (self) {
+            .blocked => "blocked",
+            .ready => "ready",
+            .running => "running",
+            .retry => "retry",
+            .completed => "completed",
+            .dead => "dead",
+        };
+    }
+
+    pub fn fromSql(raw: []const u8) error{InvalidWorkItemState}!WorkItemState {
+        if (std.mem.eql(u8, raw, "blocked")) return .blocked;
+        if (std.mem.eql(u8, raw, "ready")) return .ready;
+        if (std.mem.eql(u8, raw, "running")) return .running;
+        if (std.mem.eql(u8, raw, "retry")) return .retry;
+        if (std.mem.eql(u8, raw, "completed")) return .completed;
+        if (std.mem.eql(u8, raw, "dead")) return .dead;
+        return error.InvalidWorkItemState;
+    }
+};
+
 pub const InitialState = enum {
     ready,
     blocked,
@@ -72,12 +102,29 @@ pub const KindConcurrencyCap = struct {
     max_running_per_job: i32,
 };
 
+/// Job-level sibling hold filter for `ClaimOptions`.
+///
+/// When configured, `Queue.claim` skips any job that currently has at least one
+/// `work_items` row matching `state` (and, when non-null, `kind` and `error_code`).
+pub const JobHoldFilter = struct {
+    /// Optional holding sibling work kind. When null, any kind in `state` matches.
+    kind: ?[]const u8 = null,
+    /// Work item state of a holding sibling row. Defaults to `.blocked`.
+    state: WorkItemState = .blocked,
+    /// Optional `last_error_code` of a holding sibling row. When null, any error code matches.
+    error_code: ?[]const u8 = null,
+};
+
 pub const ClaimOptions = struct {
     /// Optional work kind filter. When null, any claimable kind is eligible.
     kind: ?[]const u8 = null,
     /// Optional per-job concurrency cap for a specific work kind, enforced across
     /// processes by locking the parent `queue_jobs` row (`FOR NO KEY UPDATE SKIP LOCKED`).
     kind_cap: ?KindConcurrencyCap = null,
+    /// Optional job-level sibling hold filter. When set, jobs with a matching
+    /// holding sibling row are skipped during claim selection (and rechecked after
+    /// locking the parent job when `kind_cap` is also set).
+    job_hold: ?JobHoldFilter = null,
 };
 
 pub const Options = struct {
@@ -141,12 +188,20 @@ pub fn validateWorkKind(kind: []const u8) error{InvalidWorkKind}!void {
     if (kind.len == 0 or kind.len > max_kind_len) return error.InvalidWorkKind;
 }
 
-pub fn validateClaimOptions(opts: ClaimOptions) error{ InvalidWorkKind, InvalidConcurrencyCap }!void {
+pub fn validateJobHoldFilter(hold: JobHoldFilter) error{ InvalidWorkKind, InvalidErrorCode }!void {
+    if (hold.kind) |kind| try validateWorkKind(kind);
+    if (hold.error_code) |code| try validateErrorCode(code);
+}
+
+pub fn validateClaimOptions(
+    opts: ClaimOptions,
+) error{ InvalidWorkKind, InvalidConcurrencyCap, InvalidErrorCode }!void {
     if (opts.kind) |kind| try validateWorkKind(kind);
     if (opts.kind_cap) |cap| {
         try validateWorkKind(cap.kind);
         if (cap.max_running_per_job <= 0) return error.InvalidConcurrencyCap;
     }
+    if (opts.job_hold) |hold| try validateJobHoldFilter(hold);
 }
 
 pub fn validateEnqueueOptions(opts: EnqueueOptions) !void {
@@ -238,10 +293,34 @@ pub fn Queue(comptime Pool: type) type {
 
             var query_row = if (claim_opts.kind_cap) |cap| blk: {
                 // Serialize decisions for a job across processes. The second statement
-                // gets a fresh snapshot after the parent lock and rechecks the cap.
+                // gets a fresh snapshot after the parent lock and rechecks the cap and hold.
                 var job_id_buf: [max_job_id_len]u8 = undefined;
                 const chosen_len = select: {
-                    const parent_opt = if (claim_opts.kind) |filter_kind|
+                    const parent_opt = if (claim_opts.job_hold) |hold|
+                        if (claim_opts.kind) |filter_kind|
+                            try conn.row(
+                                sql.claim_capped_lock_parent_by_kind_with_hold,
+                                .{
+                                    cap.kind,
+                                    @as(i64, cap.max_running_per_job),
+                                    filter_kind,
+                                    hold.state.asSql(),
+                                    hold.kind,
+                                    hold.error_code,
+                                },
+                            )
+                        else
+                            try conn.row(
+                                sql.claim_capped_lock_parent_with_hold,
+                                .{
+                                    cap.kind,
+                                    @as(i64, cap.max_running_per_job),
+                                    hold.state.asSql(),
+                                    hold.kind,
+                                    hold.error_code,
+                                },
+                            )
+                    else if (claim_opts.kind) |filter_kind|
                         try conn.row(
                             sql.claim_capped_lock_parent_by_kind,
                             .{ cap.kind, @as(i64, cap.max_running_per_job), filter_kind },
@@ -262,8 +341,38 @@ pub fn Queue(comptime Pool: type) type {
                     @memcpy(job_id_buf[0..raw_id.len], raw_id);
                     break :select raw_id.len;
                 };
-                const chosen = job_id_buf[0..chosen_len];
-                break :blk (if (claim_opts.kind) |filter_kind|
+                const chosen: []const u8 = job_id_buf[0..chosen_len];
+                break :blk (if (claim_opts.job_hold) |hold|
+                    if (claim_opts.kind) |filter_kind|
+                        try conn.row(
+                            sql.claim_capped_update_by_kind_with_hold,
+                            .{
+                                owner,
+                                lease_ms,
+                                chosen,
+                                cap.kind,
+                                @as(i64, cap.max_running_per_job),
+                                filter_kind,
+                                hold.state.asSql(),
+                                hold.kind,
+                                hold.error_code,
+                            },
+                        )
+                    else
+                        try conn.row(
+                            sql.claim_capped_update_with_hold,
+                            .{
+                                owner,
+                                lease_ms,
+                                chosen,
+                                cap.kind,
+                                @as(i64, cap.max_running_per_job),
+                                hold.state.asSql(),
+                                hold.kind,
+                                hold.error_code,
+                            },
+                        )
+                else if (claim_opts.kind) |filter_kind|
                     try conn.row(
                         sql.claim_capped_update_by_kind,
                         .{ owner, lease_ms, chosen, cap.kind, @as(i64, cap.max_running_per_job), filter_kind },
@@ -278,7 +387,31 @@ pub fn Queue(comptime Pool: type) type {
                     return null;
                 };
             } else blk: {
-                break :blk (if (claim_opts.kind) |filter_kind|
+                break :blk (if (claim_opts.job_hold) |hold|
+                    if (claim_opts.kind) |filter_kind|
+                        try conn.row(
+                            sql.claim_by_kind_with_hold,
+                            .{
+                                owner,
+                                lease_ms,
+                                filter_kind,
+                                hold.state.asSql(),
+                                hold.kind,
+                                hold.error_code,
+                            },
+                        )
+                    else
+                        try conn.row(
+                            sql.claim_uncapped_with_hold,
+                            .{
+                                owner,
+                                lease_ms,
+                                hold.state.asSql(),
+                                hold.kind,
+                                hold.error_code,
+                            },
+                        )
+                else if (claim_opts.kind) |filter_kind|
                     try conn.row(sql.claim_by_kind, .{ owner, lease_ms, filter_kind })
                 else
                     try conn.row(sql.claim_uncapped, .{ owner, lease_ms })) orelse {

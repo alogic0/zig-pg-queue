@@ -253,6 +253,36 @@ test "SQL constants are generic and contain no domain-specific work kinds" {
     try std.testing.expect(std.mem.indexOf(u8, pg_queue.sql.claim_uncapped, "FOR UPDATE SKIP LOCKED") != null);
     try std.testing.expect(std.mem.indexOf(u8, pg_queue.sql.claim_capped_lock_parent, "FOR NO KEY UPDATE OF j SKIP LOCKED") != null);
     try std.testing.expect(std.mem.indexOf(u8, pg_queue.sql.claim_capped_update, "FOR UPDATE SKIP LOCKED") != null);
+
+    const hold_queries = [_]struct { sql: []const u8, max_param: u8 }{
+        .{ .sql = pg_queue.sql.claim_uncapped_with_hold, .max_param = 5 },
+        .{ .sql = pg_queue.sql.claim_by_kind_with_hold, .max_param = 6 },
+        .{ .sql = pg_queue.sql.claim_capped_lock_parent_with_hold, .max_param = 5 },
+        .{ .sql = pg_queue.sql.claim_capped_lock_parent_by_kind_with_hold, .max_param = 6 },
+        .{ .sql = pg_queue.sql.claim_capped_update_with_hold, .max_param = 8 },
+        .{ .sql = pg_queue.sql.claim_capped_update_by_kind_with_hold, .max_param = 9 },
+    };
+    for (hold_queries) |entry| {
+        try std.testing.expect(std.mem.indexOf(u8, entry.sql, "NOT EXISTS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, entry.sql, "cleaner.chunk") == null);
+        try std.testing.expect(std.mem.indexOf(u8, entry.sql, "DncIpAccessDenied") == null);
+        var p: u8 = 1;
+        while (p <= entry.max_param) : (p += 1) {
+            var placeholder: [4]u8 = undefined;
+            const tok = std.fmt.bufPrint(&placeholder, "${d}", .{p}) catch unreachable;
+            try std.testing.expect(std.mem.indexOf(u8, entry.sql, tok) != null);
+        }
+        var extra: [4]u8 = undefined;
+        const extra_tok = std.fmt.bufPrint(&extra, "${d}", .{entry.max_param + 1}) catch unreachable;
+        try std.testing.expect(std.mem.indexOf(u8, entry.sql, extra_tok) == null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, pg_queue.sql.claim_uncapped_with_hold, "FOR UPDATE SKIP LOCKED") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pg_queue.sql.claim_by_kind_with_hold, "FOR UPDATE SKIP LOCKED") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pg_queue.sql.claim_capped_lock_parent_with_hold, "FOR NO KEY UPDATE OF j SKIP LOCKED") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pg_queue.sql.claim_capped_lock_parent_by_kind_with_hold, "FOR NO KEY UPDATE OF j SKIP LOCKED") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pg_queue.sql.claim_capped_update_with_hold, "FOR UPDATE SKIP LOCKED") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pg_queue.sql.claim_capped_update_by_kind_with_hold, "FOR UPDATE SKIP LOCKED") != null);
+
     try std.testing.expect(std.mem.indexOf(u8, pg_queue.sql.claim_capped_lock_parent, "cleaner.chunk") == null);
     try std.testing.expect(std.mem.indexOf(u8, pg_queue.sql.claim_capped_update, "cleaner.chunk") == null);
     try std.testing.expect(std.mem.indexOf(u8, pg_queue.sql.reset, "cleaner_") == null);
@@ -263,6 +293,24 @@ test "SQL constants are generic and contain no domain-specific work kinds" {
         if (std.mem.trim(u8, chunk, " \t\r\n").len > 0) ddl_chunks += 1;
     }
     try std.testing.expectEqual(@as(usize, 7), ddl_chunks);
+}
+
+test "WorkItemState round-trips canonical SQL states and rejects unknown values" {
+    const all_states = [_]pg_queue.WorkItemState{
+        .blocked,
+        .ready,
+        .running,
+        .retry,
+        .completed,
+        .dead,
+    };
+    for (all_states) |state| {
+        try std.testing.expectEqual(state, try pg_queue.WorkItemState.fromSql(state.asSql()));
+    }
+    try std.testing.expectError(error.InvalidWorkItemState, pg_queue.WorkItemState.fromSql(""));
+    try std.testing.expectError(error.InvalidWorkItemState, pg_queue.WorkItemState.fromSql("Blocked"));
+    try std.testing.expectError(error.InvalidWorkItemState, pg_queue.WorkItemState.fromSql("failed"));
+    try std.testing.expectError(error.InvalidWorkItemState, pg_queue.WorkItemState.fromSql("blocked "));
 }
 
 test "input validation rejects malformed arguments before touching the pool" {
@@ -285,6 +333,18 @@ test "input validation rejects malformed arguments before touching the pool" {
     }));
     try std.testing.expectError(error.InvalidConcurrencyCap, q.claimWithOptions(std.testing.allocator, "worker-1", 1000, .{
         .kind_cap = .{ .kind = "batch.chunk", .max_running_per_job = 0 },
+    }));
+    try std.testing.expectError(error.InvalidWorkKind, q.claimWithOptions(std.testing.allocator, "worker-1", 1000, .{
+        .job_hold = .{ .kind = "" },
+    }));
+    try std.testing.expectError(error.InvalidWorkKind, q.claimWithOptions(std.testing.allocator, "worker-1", 1000, .{
+        .job_hold = .{ .kind = &too_long_kind },
+    }));
+    try std.testing.expectError(error.InvalidErrorCode, q.claimWithOptions(std.testing.allocator, "worker-1", 1000, .{
+        .job_hold = .{ .error_code = "" },
+    }));
+    try std.testing.expectError(error.InvalidErrorCode, q.claimWithOptions(std.testing.allocator, "worker-1", 1000, .{
+        .job_hold = .{ .error_code = &too_long_err },
     }));
 
     try std.testing.expectError(error.InvalidLeaseOwner, q.renewLease(1, "", 1000));
@@ -702,4 +762,651 @@ test "retry.Schedule handles defaults, custom schedules, overrides, clamping, an
         error.InvalidRetryDelay,
         (pg_queue.retry.Schedule{ .override_ms = -10 }).validate(),
     );
+}
+
+test "validateClaimOptions accepts valid job_hold filters and rejects malformed ones" {
+    const max_kind: [pg_queue.max_kind_len]u8 = @splat('k');
+    const max_err: [pg_queue.max_error_code_len]u8 = @splat('e');
+    const too_long_kind: [pg_queue.max_kind_len + 1]u8 = @splat('k');
+    const too_long_err: [pg_queue.max_error_code_len + 1]u8 = @splat('e');
+
+    try pg_queue.validateClaimOptions(.{});
+    try pg_queue.validateClaimOptions(.{ .job_hold = .{} });
+    try pg_queue.validateClaimOptions(.{
+        .job_hold = .{
+            .kind = "batch.chunk",
+            .state = .blocked,
+            .error_code = "upstream_ip_denied",
+        },
+    });
+    try pg_queue.validateClaimOptions(.{
+        .kind = "batch.chunk",
+        .kind_cap = .{ .kind = "batch.chunk", .max_running_per_job = 2 },
+        .job_hold = .{
+            .kind = &max_kind,
+            .state = .dead,
+            .error_code = &max_err,
+        },
+    });
+    try pg_queue.validateClaimOptions(.{
+        .job_hold = .{ .kind = null, .state = .retry, .error_code = null },
+    });
+
+    try pg_queue.validateJobHoldFilter(.{});
+    try std.testing.expectError(error.InvalidWorkKind, pg_queue.validateJobHoldFilter(.{ .kind = "" }));
+    try std.testing.expectError(error.InvalidWorkKind, pg_queue.validateJobHoldFilter(.{ .kind = &too_long_kind }));
+    try std.testing.expectError(error.InvalidErrorCode, pg_queue.validateJobHoldFilter(.{ .error_code = "" }));
+    try std.testing.expectError(error.InvalidErrorCode, pg_queue.validateJobHoldFilter(.{ .error_code = &too_long_err }));
+
+    try std.testing.expectError(error.InvalidWorkKind, pg_queue.validateClaimOptions(.{
+        .job_hold = .{ .kind = "", .state = .blocked, .error_code = "ok" },
+    }));
+    try std.testing.expectError(error.InvalidWorkKind, pg_queue.validateClaimOptions(.{
+        .job_hold = .{ .kind = &too_long_kind, .state = .blocked, .error_code = "ok" },
+    }));
+    try std.testing.expectError(error.InvalidErrorCode, pg_queue.validateClaimOptions(.{
+        .job_hold = .{ .kind = "batch.chunk", .state = .blocked, .error_code = "" },
+    }));
+    try std.testing.expectError(error.InvalidErrorCode, pg_queue.validateClaimOptions(.{
+        .job_hold = .{ .kind = "batch.chunk", .state = .blocked, .error_code = &too_long_err },
+    }));
+}
+
+test "claim matrix covers all kind_cap x job_hold x kind combinations with exact SQL and bound params" {
+    const parent_cells = [_]Cell{.{ .text = sample_job_id }};
+    const script = [_]ScriptedReply{
+        // 1. kind_cap = null, job_hold = null, kind = null
+        .{ .row_cells = &sample_work_cells },
+        // 2. kind_cap = null, job_hold = null, kind = set
+        .{ .row_cells = &sample_work_cells },
+        // 3. kind_cap = null, job_hold = full, kind = null
+        .{ .row_cells = &sample_work_cells },
+        // 4. kind_cap = null, job_hold = wildcards (kind=null, error_code=null), kind = null
+        .{ .row_cells = &sample_work_cells },
+        // 5. kind_cap = null, job_hold = full, kind = set
+        .{ .row_cells = &sample_work_cells },
+        // 6. kind_cap = set, job_hold = null, kind = null
+        .{ .row_cells = &parent_cells },
+        .{ .row_cells = &sample_work_cells },
+        // 7. kind_cap = set, job_hold = null, kind = set
+        .{ .row_cells = &parent_cells },
+        .{ .row_cells = &sample_work_cells },
+        // 8. kind_cap = set, job_hold = full, kind = null
+        .{ .row_cells = &parent_cells },
+        .{ .row_cells = &sample_work_cells },
+        // 9. kind_cap = set, job_hold = full, kind = set
+        .{ .row_cells = &parent_cells },
+        .{ .row_cells = &sample_work_cells },
+        // 10. kind_cap = set, job_hold = partial (kind=null), kind = null -> post-lock recheck empty
+        .{ .row_cells = &parent_cells },
+        .{ .row_none = {} },
+        // 11. kind_cap = set, job_hold = full, kind = null -> parent lock empty
+        .{ .row_none = {} },
+    };
+
+    var pool = MockPool.init(std.testing.allocator, &script);
+    defer pool.deinit();
+    const q = pg_queue.init(&pool, .{});
+
+    const full_hold: pg_queue.JobHoldFilter = .{
+        .kind = "batch.chunk",
+        .state = .blocked,
+        .error_code = "upstream_ip_denied",
+    };
+    const cap: pg_queue.KindConcurrencyCap = .{
+        .kind = "batch.chunk",
+        .max_running_per_job = 2,
+    };
+
+    // 1. uncapped, no hold, any kind
+    {
+        var item = (try q.claimWithOptions(std.testing.allocator, "w1", 10_000, .{})).?;
+        defer item.deinit();
+        try std.testing.expectEqualStrings(pg_queue.sql.claim_uncapped, pool.calls.items[0].sql);
+        try std.testing.expectEqualStrings("w1|10000", pool.calls.items[0].params_summary);
+    }
+
+    // 2. uncapped, no hold, filtered kind
+    {
+        var item = (try q.claimWithOptions(std.testing.allocator, "w1", 10_000, .{
+            .kind = "batch.chunk",
+        })).?;
+        defer item.deinit();
+        try std.testing.expectEqualStrings(pg_queue.sql.claim_by_kind, pool.calls.items[1].sql);
+        try std.testing.expectEqualStrings("w1|10000|batch.chunk", pool.calls.items[1].params_summary);
+    }
+
+    // 3. uncapped, full hold, any kind
+    {
+        var item = (try q.claimWithOptions(std.testing.allocator, "w1", 10_000, .{
+            .job_hold = full_hold,
+        })).?;
+        defer item.deinit();
+        try std.testing.expectEqualStrings(pg_queue.sql.claim_uncapped_with_hold, pool.calls.items[2].sql);
+        try std.testing.expectEqualStrings("w1|10000|blocked|batch.chunk|upstream_ip_denied", pool.calls.items[2].params_summary);
+    }
+
+    // 4. uncapped, wildcard hold (state=.dead, kind=null, error_code=null), any kind
+    {
+        var item = (try q.claimWithOptions(std.testing.allocator, "w1", 10_000, .{
+            .job_hold = .{ .state = .dead },
+        })).?;
+        defer item.deinit();
+        try std.testing.expectEqualStrings(pg_queue.sql.claim_uncapped_with_hold, pool.calls.items[3].sql);
+        try std.testing.expectEqualStrings("w1|10000|dead|<null>|<null>", pool.calls.items[3].params_summary);
+    }
+
+    // 5. uncapped, full hold, filtered kind
+    {
+        var item = (try q.claimWithOptions(std.testing.allocator, "w1", 10_000, .{
+            .kind = "batch.finalize",
+            .job_hold = full_hold,
+        })).?;
+        defer item.deinit();
+        try std.testing.expectEqualStrings(pg_queue.sql.claim_by_kind_with_hold, pool.calls.items[4].sql);
+        try std.testing.expectEqualStrings("w1|10000|batch.finalize|blocked|batch.chunk|upstream_ip_denied", pool.calls.items[4].params_summary);
+    }
+
+    // 6. capped, no hold, any kind
+    {
+        var item = (try q.claimWithOptions(std.testing.allocator, "w1", 10_000, .{
+            .kind_cap = cap,
+        })).?;
+        defer item.deinit();
+        try std.testing.expectEqualStrings(pg_queue.sql.claim_capped_lock_parent, pool.calls.items[5].sql);
+        try std.testing.expectEqualStrings("batch.chunk|2", pool.calls.items[5].params_summary);
+        try std.testing.expectEqualStrings(pg_queue.sql.claim_capped_update, pool.calls.items[6].sql);
+        try std.testing.expectEqualStrings("w1|10000|" ++ sample_job_id ++ "|batch.chunk|2", pool.calls.items[6].params_summary);
+    }
+
+    // 7. capped, no hold, filtered kind
+    {
+        var item = (try q.claimWithOptions(std.testing.allocator, "w1", 10_000, .{
+            .kind = "batch.chunk",
+            .kind_cap = cap,
+        })).?;
+        defer item.deinit();
+        try std.testing.expectEqualStrings(pg_queue.sql.claim_capped_lock_parent_by_kind, pool.calls.items[7].sql);
+        try std.testing.expectEqualStrings("batch.chunk|2|batch.chunk", pool.calls.items[7].params_summary);
+        try std.testing.expectEqualStrings(pg_queue.sql.claim_capped_update_by_kind, pool.calls.items[8].sql);
+        try std.testing.expectEqualStrings("w1|10000|" ++ sample_job_id ++ "|batch.chunk|2|batch.chunk", pool.calls.items[8].params_summary);
+    }
+
+    // 8. capped, full hold, any kind (configured via Queue options)
+    {
+        const configured_q = pg_queue.init(&pool, .{
+            .claim = .{
+                .kind_cap = cap,
+                .job_hold = full_hold,
+            },
+        });
+        var item = (try configured_q.claim(std.testing.allocator, "w1", 10_000)).?;
+        defer item.deinit();
+        try std.testing.expectEqualStrings(pg_queue.sql.claim_capped_lock_parent_with_hold, pool.calls.items[9].sql);
+        try std.testing.expectEqualStrings("batch.chunk|2|blocked|batch.chunk|upstream_ip_denied", pool.calls.items[9].params_summary);
+        try std.testing.expectEqualStrings(pg_queue.sql.claim_capped_update_with_hold, pool.calls.items[10].sql);
+        try std.testing.expectEqualStrings("w1|10000|" ++ sample_job_id ++ "|batch.chunk|2|blocked|batch.chunk|upstream_ip_denied", pool.calls.items[10].params_summary);
+    }
+
+    // 9. capped, full hold, filtered kind
+    {
+        var item = (try q.claimWithOptions(std.testing.allocator, "w1", 10_000, .{
+            .kind = "batch.chunk",
+            .kind_cap = cap,
+            .job_hold = full_hold,
+        })).?;
+        defer item.deinit();
+        try std.testing.expectEqualStrings(pg_queue.sql.claim_capped_lock_parent_by_kind_with_hold, pool.calls.items[11].sql);
+        try std.testing.expectEqualStrings("batch.chunk|2|batch.chunk|blocked|batch.chunk|upstream_ip_denied", pool.calls.items[11].params_summary);
+        try std.testing.expectEqualStrings(pg_queue.sql.claim_capped_update_by_kind_with_hold, pool.calls.items[12].sql);
+        try std.testing.expectEqualStrings("w1|10000|" ++ sample_job_id ++ "|batch.chunk|2|batch.chunk|blocked|batch.chunk|upstream_ip_denied", pool.calls.items[12].params_summary);
+    }
+
+    // 10. capped, partial hold (kind=null), recheck returns null after parent lock
+    {
+        const item = try q.claimWithOptions(std.testing.allocator, "w1", 10_000, .{
+            .kind_cap = cap,
+            .job_hold = .{ .kind = null, .state = .blocked, .error_code = "rate_limited" },
+        });
+        try std.testing.expect(item == null);
+        try std.testing.expectEqualStrings(pg_queue.sql.claim_capped_lock_parent_with_hold, pool.calls.items[13].sql);
+        try std.testing.expectEqualStrings("batch.chunk|2|blocked|<null>|rate_limited", pool.calls.items[13].params_summary);
+        try std.testing.expectEqualStrings(pg_queue.sql.claim_capped_update_with_hold, pool.calls.items[14].sql);
+        try std.testing.expectEqualStrings("w1|10000|" ++ sample_job_id ++ "|batch.chunk|2|blocked|<null>|rate_limited", pool.calls.items[14].params_summary);
+    }
+
+    // 11. capped, full hold, parent lock returns null
+    {
+        const item = try q.claimWithOptions(std.testing.allocator, "w1", 10_000, .{
+            .kind_cap = cap,
+            .job_hold = full_hold,
+        });
+        try std.testing.expect(item == null);
+        try std.testing.expectEqualStrings(pg_queue.sql.claim_capped_lock_parent_with_hold, pool.calls.items[15].sql);
+    }
+
+    try std.testing.expectEqual(@as(usize, 11), pool.commits);
+    try std.testing.expectEqual(@as(usize, 0), pool.rollbacks);
+    try std.testing.expectEqual(@as(usize, 0), pool.open_conns);
+}
+
+const SimWorkItem = struct {
+    id: i64,
+    job_id: []const u8,
+    kind: []const u8,
+    state: pg_queue.WorkItemState,
+    priority: i32 = 0,
+    attempts: i32 = 0,
+    max_attempts: i32 = 5,
+    chunk_id: i32 = 0,
+    last_error_code: ?[]const u8 = null,
+    idempotency_key: []const u8,
+};
+
+const SimHoldSpec = struct {
+    state: []const u8,
+    kind: ?[]const u8,
+    error_code: ?[]const u8,
+};
+
+/// In-memory queue evaluator implementing the Pool/Conn/Row interface to test
+/// job-level sibling hold semantics end-to-end through `Queue.claim`.
+const SimulatedQueuePool = struct {
+    items: []SimWorkItem,
+    after_parent_lock: ?*const fn ([]SimWorkItem) void = null,
+    commits: usize = 0,
+
+    pub const Row = struct {
+        kind: union(enum) {
+            job_id: []const u8,
+            item: *const SimWorkItem,
+        },
+
+        pub fn get(self: Row, comptime T: type, index: usize) !T {
+            return switch (self.kind) {
+                .job_id => |jid| if (index == 0 and T == []const u8) jid else error.ColumnOutOfBounds,
+                .item => |it| switch (index) {
+                    0 => if (T == i64) it.id else error.TypeMismatch,
+                    1 => if (T == []const u8) it.job_id else error.TypeMismatch,
+                    2 => if (T == []const u8) it.kind else error.TypeMismatch,
+                    3 => if (T == []const u8) "{}" else error.TypeMismatch,
+                    4 => if (T == i32) it.chunk_id else error.TypeMismatch,
+                    5 => if (T == []const u8) it.job_id else error.TypeMismatch,
+                    6 => if (T == []const u8) it.idempotency_key else error.TypeMismatch,
+                    7 => if (T == i32) it.attempts else error.TypeMismatch,
+                    8 => if (T == i32) it.max_attempts else error.TypeMismatch,
+                    else => error.ColumnOutOfBounds,
+                },
+            };
+        }
+
+        pub fn deinit(_: *Row) void {}
+    };
+
+    pub const Conn = struct {
+        pool: *SimulatedQueuePool,
+
+        pub fn begin(_: *Conn) !void {}
+        pub fn commit(self: *Conn) !void {
+            self.pool.commits += 1;
+        }
+        pub fn rollback(_: *Conn) void {}
+        pub fn release(_: *Conn) void {}
+        pub fn exec(_: *Conn, _: []const u8, _: anytype) !?i64 {
+            return 0;
+        }
+
+        pub fn row(self: *Conn, query: []const u8, args: anytype) !?Row {
+            if (std.mem.eql(u8, query, pg_queue.sql.claim_uncapped)) {
+                return self.pool.claimItem(null, null, null, null, null);
+            } else if (std.mem.eql(u8, query, pg_queue.sql.claim_by_kind)) {
+                return self.pool.claimItem(null, expectText(args, 2), null, null, null);
+            } else if (std.mem.eql(u8, query, pg_queue.sql.claim_uncapped_with_hold)) {
+                return self.pool.claimItem(null, null, null, null, .{
+                    .state = expectText(args, 2),
+                    .kind = expectOptText(args, 3),
+                    .error_code = expectOptText(args, 4),
+                });
+            } else if (std.mem.eql(u8, query, pg_queue.sql.claim_by_kind_with_hold)) {
+                return self.pool.claimItem(null, expectText(args, 2), null, null, .{
+                    .state = expectText(args, 3),
+                    .kind = expectOptText(args, 4),
+                    .error_code = expectOptText(args, 5),
+                });
+            } else if (std.mem.eql(u8, query, pg_queue.sql.claim_capped_lock_parent)) {
+                return self.pool.selectParentJob(expectText(args, 0), expectI64(args, 1), null, null);
+            } else if (std.mem.eql(u8, query, pg_queue.sql.claim_capped_lock_parent_by_kind)) {
+                return self.pool.selectParentJob(expectText(args, 0), expectI64(args, 1), expectText(args, 2), null);
+            } else if (std.mem.eql(u8, query, pg_queue.sql.claim_capped_lock_parent_with_hold)) {
+                return self.pool.selectParentJob(expectText(args, 0), expectI64(args, 1), null, .{
+                    .state = expectText(args, 2),
+                    .kind = expectOptText(args, 3),
+                    .error_code = expectOptText(args, 4),
+                });
+            } else if (std.mem.eql(u8, query, pg_queue.sql.claim_capped_lock_parent_by_kind_with_hold)) {
+                return self.pool.selectParentJob(expectText(args, 0), expectI64(args, 1), expectText(args, 2), .{
+                    .state = expectText(args, 3),
+                    .kind = expectOptText(args, 4),
+                    .error_code = expectOptText(args, 5),
+                });
+            } else if (std.mem.eql(u8, query, pg_queue.sql.claim_capped_update)) {
+                return self.pool.claimItem(expectText(args, 2), null, expectText(args, 3), expectI64(args, 4), null);
+            } else if (std.mem.eql(u8, query, pg_queue.sql.claim_capped_update_by_kind)) {
+                return self.pool.claimItem(expectText(args, 2), expectText(args, 5), expectText(args, 3), expectI64(args, 4), null);
+            } else if (std.mem.eql(u8, query, pg_queue.sql.claim_capped_update_with_hold)) {
+                return self.pool.claimItem(expectText(args, 2), null, expectText(args, 3), expectI64(args, 4), .{
+                    .state = expectText(args, 5),
+                    .kind = expectOptText(args, 6),
+                    .error_code = expectOptText(args, 7),
+                });
+            } else if (std.mem.eql(u8, query, pg_queue.sql.claim_capped_update_by_kind_with_hold)) {
+                return self.pool.claimItem(expectText(args, 2), expectText(args, 5), expectText(args, 3), expectI64(args, 4), .{
+                    .state = expectText(args, 6),
+                    .kind = expectOptText(args, 7),
+                    .error_code = expectOptText(args, 8),
+                });
+            }
+            return error.UnsupportedQuery;
+        }
+    };
+
+    pub fn acquire(self: *SimulatedQueuePool) !Conn {
+        return .{ .pool = self };
+    }
+    pub fn exec(self: *SimulatedQueuePool, query: []const u8, args: anytype) !?i64 {
+        var c = try self.acquire();
+        return c.exec(query, args);
+    }
+    pub fn row(self: *SimulatedQueuePool, query: []const u8, args: anytype) !?Row {
+        var c = try self.acquire();
+        return c.row(query, args);
+    }
+
+    fn runningCount(self: *const SimulatedQueuePool, job_id: []const u8, cap_kind: []const u8) i64 {
+        var count: i64 = 0;
+        for (self.items) |it| {
+            if (std.mem.eql(u8, it.job_id, job_id) and
+                std.mem.eql(u8, it.kind, cap_kind) and
+                it.state == .running)
+            {
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    fn jobIsHeld(self: *const SimulatedQueuePool, job_id: []const u8, hold: SimHoldSpec) bool {
+        for (self.items) |sibling| {
+            if (!std.mem.eql(u8, sibling.job_id, job_id)) continue;
+            if (!std.mem.eql(u8, sibling.state.asSql(), hold.state)) continue;
+            if (hold.kind) |k| {
+                if (!std.mem.eql(u8, sibling.kind, k)) continue;
+            }
+            if (hold.error_code) |code| {
+                const sibling_err = sibling.last_error_code orelse continue;
+                if (!std.mem.eql(u8, sibling_err, code)) continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    fn isEligible(
+        self: *const SimulatedQueuePool,
+        it: SimWorkItem,
+        job_filter: ?[]const u8,
+        kind_filter: ?[]const u8,
+        cap_kind: ?[]const u8,
+        cap_limit: ?i64,
+        hold: ?SimHoldSpec,
+    ) bool {
+        if (job_filter) |jf| {
+            if (!std.mem.eql(u8, it.job_id, jf)) return false;
+        }
+        if (it.state != .ready and it.state != .retry) return false;
+        if (it.attempts >= it.max_attempts) return false;
+        if (kind_filter) |kf| {
+            if (!std.mem.eql(u8, it.kind, kf)) return false;
+        }
+        if (hold) |h| {
+            if (self.jobIsHeld(it.job_id, h)) return false;
+        }
+        if (cap_kind) |ck| {
+            if (std.mem.eql(u8, it.kind, ck) and self.runningCount(it.job_id, ck) >= cap_limit.?) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn selectParentJob(
+        self: *SimulatedQueuePool,
+        cap_kind: []const u8,
+        cap_limit: i64,
+        kind_filter: ?[]const u8,
+        hold: ?SimHoldSpec,
+    ) ?Row {
+        var best_idx: ?usize = null;
+        for (self.items, 0..) |it, idx| {
+            if (!self.isEligible(it, null, kind_filter, cap_kind, cap_limit, hold)) continue;
+            if (best_idx) |bi| {
+                const best = self.items[bi];
+                const it_running = self.runningCount(it.job_id, cap_kind);
+                const best_running = self.runningCount(best.job_id, cap_kind);
+                const better = (it.priority > best.priority) or
+                    (it.priority == best.priority and it_running < best_running) or
+                    (it.priority == best.priority and it_running == best_running and it.id < best.id);
+                if (better) best_idx = idx;
+            } else {
+                best_idx = idx;
+            }
+        }
+        const chosen_idx = best_idx orelse return null;
+        const job_id = self.items[chosen_idx].job_id;
+        if (self.after_parent_lock) |hook| {
+            hook(self.items);
+        }
+        return .{ .kind = .{ .job_id = job_id } };
+    }
+
+    fn claimItem(
+        self: *SimulatedQueuePool,
+        job_filter: ?[]const u8,
+        kind_filter: ?[]const u8,
+        cap_kind: ?[]const u8,
+        cap_limit: ?i64,
+        hold: ?SimHoldSpec,
+    ) ?Row {
+        var best_idx: ?usize = null;
+        for (self.items, 0..) |it, idx| {
+            if (!self.isEligible(it, job_filter, kind_filter, cap_kind, cap_limit, hold)) continue;
+            if (best_idx) |bi| {
+                const best = self.items[bi];
+                const better = (it.priority > best.priority) or
+                    (it.priority == best.priority and it.id < best.id);
+                if (better) best_idx = idx;
+            } else {
+                best_idx = idx;
+            }
+        }
+        const chosen_idx = best_idx orelse return null;
+        self.items[chosen_idx].state = .running;
+        self.items[chosen_idx].attempts += 1;
+        return .{ .kind = .{ .item = &self.items[chosen_idx] } };
+    }
+
+    fn expectText(args: anytype, comptime idx: usize) []const u8 {
+        const fields = @typeInfo(@TypeOf(args)).@"struct".field_names;
+        if (idx >= fields.len) unreachable;
+        const val = @field(args, fields[idx]);
+        const T = @TypeOf(val);
+        switch (@typeInfo(T)) {
+            .pointer => |info| {
+                if (info.size == .slice and info.child == u8) return val;
+                if (info.size == .one and @typeInfo(info.child) == .array and @typeInfo(info.child).array.child == u8) {
+                    return val;
+                }
+            },
+            else => {},
+        }
+        unreachable;
+    }
+
+    fn expectOptText(args: anytype, comptime idx: usize) ?[]const u8 {
+        const fields = @typeInfo(@TypeOf(args)).@"struct".field_names;
+        if (idx >= fields.len) unreachable;
+        const val = @field(args, fields[idx]);
+        if (@TypeOf(val) == ?[]const u8) return val;
+        unreachable;
+    }
+
+    fn expectI64(args: anytype, comptime idx: usize) i64 {
+        const fields = @typeInfo(@TypeOf(args)).@"struct".field_names;
+        if (idx >= fields.len) unreachable;
+        const val = @field(args, fields[idx]);
+        if (@TypeOf(val) == i64) return val;
+        unreachable;
+    }
+};
+
+fn flipJobAToBlocked(items: []SimWorkItem) void {
+    items[0].state = .blocked;
+    items[0].last_error_code = "upstream_ip_denied";
+}
+
+test "job_hold prevents claiming sibling items in held jobs while allowing other jobs" {
+    const job_a = "11111111-1111-1111-1111-111111111111";
+    const job_b = "22222222-2222-2222-2222-222222222222";
+    const job_c = "33333333-3333-3333-3333-333333333333";
+
+    // Capped two-step claim with specific (kind, state, error_code) hold:
+    // Job A has highest priority (10) and both matching-kind and other-kind ready items,
+    // but its blocked sibling with error_code="upstream_ip_denied" holds all of Job A.
+    // Job C has a blocked sibling with a different error_code, so Job C remains claimable.
+    // Job B has no blocked sibling, so Job B remains claimable.
+    {
+        var rows = [_]SimWorkItem{
+            .{ .id = 1, .job_id = job_a, .kind = "batch.chunk", .state = .blocked, .priority = 10, .chunk_id = 0, .last_error_code = "upstream_ip_denied", .idempotency_key = "a:0" },
+            .{ .id = 2, .job_id = job_a, .kind = "batch.chunk", .state = .ready, .priority = 10, .chunk_id = 1, .idempotency_key = "a:1" },
+            .{ .id = 3, .job_id = job_a, .kind = "batch.finalize", .state = .ready, .priority = 10, .chunk_id = 2, .idempotency_key = "a:2" },
+            .{ .id = 4, .job_id = job_b, .kind = "batch.chunk", .state = .ready, .priority = 5, .chunk_id = 0, .idempotency_key = "b:0" },
+            .{ .id = 5, .job_id = job_c, .kind = "batch.chunk", .state = .blocked, .priority = 8, .chunk_id = 0, .last_error_code = "other_error", .idempotency_key = "c:0" },
+            .{ .id = 6, .job_id = job_c, .kind = "batch.chunk", .state = .ready, .priority = 8, .chunk_id = 1, .idempotency_key = "c:1" },
+        };
+        var sim: SimulatedQueuePool = .{ .items = &rows };
+        const q = pg_queue.init(&sim, .{
+            .claim = .{
+                .kind_cap = .{ .kind = "batch.chunk", .max_running_per_job = 2 },
+                .job_hold = .{
+                    .kind = "batch.chunk",
+                    .state = .blocked,
+                    .error_code = "upstream_ip_denied",
+                },
+            },
+        });
+
+        var first = (try q.claim(std.testing.allocator, "worker-1", 30_000)).?;
+        defer first.deinit();
+        try std.testing.expectEqual(@as(i64, 6), first.id);
+        try std.testing.expectEqualStrings(job_c, first.job_id);
+
+        var second = (try q.claim(std.testing.allocator, "worker-1", 30_000)).?;
+        defer second.deinit();
+        try std.testing.expectEqual(@as(i64, 4), second.id);
+        try std.testing.expectEqualStrings(job_b, second.job_id);
+
+        // Only Job A has ready items left (ids 2 and 3), and both are skipped due to the hold.
+        try std.testing.expect((try q.claim(std.testing.allocator, "worker-1", 30_000)) == null);
+
+        // Once the holding sibling is no longer blocked, Job A becomes claimable again.
+        rows[0].state = .completed;
+        var third = (try q.claim(std.testing.allocator, "worker-1", 30_000)).?;
+        defer third.deinit();
+        try std.testing.expectEqual(@as(i64, 2), third.id);
+        try std.testing.expectEqualStrings(job_a, third.job_id);
+    }
+
+    // Uncapped single-step claim with wildcard error_code=null and wildcard kind=null:
+    {
+        var rows = [_]SimWorkItem{
+            .{ .id = 10, .job_id = job_a, .kind = "batch.chunk", .state = .blocked, .priority = 10, .last_error_code = "upstream_ip_denied", .idempotency_key = "a:10" },
+            .{ .id = 11, .job_id = job_a, .kind = "batch.chunk", .state = .ready, .priority = 10, .idempotency_key = "a:11" },
+            .{ .id = 12, .job_id = job_c, .kind = "batch.setup", .state = .blocked, .priority = 8, .last_error_code = null, .idempotency_key = "c:12" },
+            .{ .id = 13, .job_id = job_c, .kind = "batch.chunk", .state = .ready, .priority = 8, .idempotency_key = "c:13" },
+            .{ .id = 14, .job_id = job_b, .kind = "batch.chunk", .state = .ready, .priority = 5, .idempotency_key = "b:14" },
+        };
+        var sim: SimulatedQueuePool = .{ .items = &rows };
+        const q = pg_queue.init(&sim, .{});
+
+        // Both Job A (error_code set) and Job C (kind="batch.setup", error_code=null) are held
+        // when kind=null and error_code=null, leaving only Job B claimable.
+        var claimed = (try q.claimWithOptions(std.testing.allocator, "worker-1", 30_000, .{
+            .kind = "batch.chunk",
+            .job_hold = .{ .kind = null, .state = .blocked, .error_code = null },
+        })).?;
+        defer claimed.deinit();
+        try std.testing.expectEqual(@as(i64, 14), claimed.id);
+        try std.testing.expectEqualStrings(job_b, claimed.job_id);
+
+        try std.testing.expect((try q.claimWithOptions(std.testing.allocator, "worker-1", 30_000, .{
+            .kind = "batch.chunk",
+            .job_hold = .{ .kind = null, .state = .blocked, .error_code = null },
+        })) == null);
+
+        // Without job_hold, highest-priority Job A item 11 is immediately claimable.
+        var unheld = (try q.claimWithOptions(std.testing.allocator, "worker-1", 30_000, .{
+            .kind = "batch.chunk",
+            .job_hold = null,
+        })).?;
+        defer unheld.deinit();
+        try std.testing.expectEqual(@as(i64, 11), unheld.id);
+        try std.testing.expectEqualStrings(job_a, unheld.job_id);
+    }
+
+    // Two-step capped claim rechecks job_hold after locking the parent job:
+    // If a sibling transitions to blocked between step 1 and step 2, step 2 returns null.
+    {
+        var rows = [_]SimWorkItem{
+            .{ .id = 20, .job_id = job_a, .kind = "batch.chunk", .state = .running, .priority = 10, .idempotency_key = "a:20" },
+            .{ .id = 21, .job_id = job_a, .kind = "batch.chunk", .state = .ready, .priority = 10, .idempotency_key = "a:21" },
+        };
+        var sim: SimulatedQueuePool = .{
+            .items = &rows,
+            .after_parent_lock = flipJobAToBlocked,
+        };
+        const q = pg_queue.init(&sim, .{
+            .claim = .{
+                .kind_cap = .{ .kind = "batch.chunk", .max_running_per_job = 2 },
+                .job_hold = .{
+                    .kind = "batch.chunk",
+                    .state = .blocked,
+                    .error_code = "upstream_ip_denied",
+                },
+            },
+        });
+
+        try std.testing.expect((try q.claim(std.testing.allocator, "worker-1", 30_000)) == null);
+        try std.testing.expectEqual(pg_queue.WorkItemState.ready, rows[1].state);
+    }
+
+    // Non-default hold state (.dead) holds jobs with a dead sibling while allowing other jobs.
+    {
+        var rows = [_]SimWorkItem{
+            .{ .id = 30, .job_id = job_a, .kind = "batch.chunk", .state = .dead, .priority = 10, .last_error_code = "fatal_schema", .idempotency_key = "a:30" },
+            .{ .id = 31, .job_id = job_a, .kind = "batch.chunk", .state = .ready, .priority = 10, .idempotency_key = "a:31" },
+            .{ .id = 32, .job_id = job_b, .kind = "batch.chunk", .state = .ready, .priority = 1, .idempotency_key = "b:32" },
+        };
+        var sim: SimulatedQueuePool = .{ .items = &rows };
+        const q = pg_queue.init(&sim, .{});
+
+        var claimed = (try q.claimWithOptions(std.testing.allocator, "worker-1", 30_000, .{
+            .job_hold = .{ .state = .dead },
+        })).?;
+        defer claimed.deinit();
+        try std.testing.expectEqual(@as(i64, 32), claimed.id);
+        try std.testing.expectEqualStrings(job_b, claimed.job_id);
+        try std.testing.expect((try q.claimWithOptions(std.testing.allocator, "worker-1", 30_000, .{
+            .job_hold = .{ .state = .dead },
+        })) == null);
+    }
 }
